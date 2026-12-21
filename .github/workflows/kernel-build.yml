@@ -1,0 +1,179 @@
+# Native aarch64 kernel RPM build with the Cliffs CDSP PAS patch.
+#
+# Why not `make srpm`: build-srpm.rs verifies the checkout against the pinned
+# signed parent SRPM, so any new patch in the series makes it refuse. Instead
+# this workflow starts from the same verified parent SRPM, rebuilds the
+# adaptation archive with 0021-cliffs-cdsp-pas.patch added to the series and
+# source-lock, and runs rpmbuild directly. No compilation ever happens on the
+# tablet.
+#
+# Runner: ubuntu-24.04-arm (free standard arm64 runner for public repos,
+# 4 vCPU / 16 GB RAM / 14 GB SSD).
+# Container: fedora:rawhide - the spec pins fc46 packages and the parent SRPM
+# was built for fedora-rawhide-aarch64.
+
+name: kernel-rpm
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [npu-ci]
+    paths:
+      - '.github/workflows/kernel-build.yml'
+      - '.github/scripts/**'
+      - 'kernel/patches/remoteproc/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-rpm-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FEDORA_IMAGE: fedora:rawhide
+  COPR_REPO_URL: https://download.copr.fedorainfracloud.org/results/mcc45tr/uke-linux-unstable/fedora-rawhide-aarch64/
+  PARENT_URL: https://github.com/saksham-991/senemos-uke-kernel-mainline/releases/download/kernel-build-inputs/parent.src.rpm
+  PARENT_SHA: d3a9c017539c6630c41774ab8593f8950d150dccd73990f5aa03255a2627fe2d
+
+jobs:
+  build-rpm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          set -eux
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache /usr/local/share/boost /usr/local/aws-cli /opt/az \
+            /opt/microsoft /usr/share/swift /usr/local/share/powershell /usr/lib/jvm \
+            /usr/local/share/chromium /usr/share/miniconda /opt/miniconda3
+          sudo apt-get -y purge \
+            '^dotnet-.*' '^llvm-.*' '^mysql-.*' '^mongodb-.*' '^php.*' \
+            'google-chrome-stable' 'firefox' 'powershell' '^mono-.*' \
+            '^aspnetcore-.*' 'azure-cli' 'microsoft-edge-.*' 'temurin-.*' \
+            'zulu-.*' || true
+          sudo apt-get -y autoremove || true
+          sudo apt-get clean || true
+          docker image prune -af || true
+          docker builder prune -af || true
+          df -h /
+
+      - uses: actions/checkout@v4
+
+      - name: Start Fedora rawhide container
+        run: |
+          set -eux
+          mkdir -p build/logs
+          docker run -d --name fedora-build \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            "$FEDORA_IMAGE" sleep infinity
+          docker exec fedora-build dnf -y install \
+            make dnf5-plugins findutils curl jq cpio xz tar coreutils python3 rpm-build zstd
+          # rawhide can ship a zstd CLI and libzstd from different builds; the
+          # module-compression step needs a self-consistent pair.
+          docker exec fedora-build bash -c 'dnf -y upgrade zstd libzstd; zstd --version; echo x | zstd -qT1 - | zstd -dq >/dev/null'
+
+      - name: Enable the Uke COPR repository
+        run: |
+          docker exec fedora-build bash -euxo pipefail -c '
+            printf "%s\n" \
+              "[copr:copr.fedorainfracloud.org:mcc45tr:uke-linux-unstable]" \
+              "name=Copr repo for uke-linux-unstable owned by mcc45tr" \
+              "baseurl='"$COPR_REPO_URL"'" \
+              "type=rpm-md" \
+              "skip_if_unavailable=True" \
+              "gpgcheck=0" \
+              "repo_gpgcheck=0" \
+              "enabled=1" \
+              > /etc/yum.repos.d/uke-linux-unstable.repo
+            dnf -y makecache
+          '
+
+      - name: Assemble sources and build RPMs
+        timeout-minutes: 330
+        run: |
+          docker exec fedora-build bash -euxo pipefail -c '
+            set -o pipefail
+            mkdir -p /work/build/parent /work/build/rpmbuild/{SOURCES,SPECS,BUILD,RPMS,SRPMS}
+            cd /work/build
+
+            echo "== fetching verified parent SRPM"
+            curl -qfsSL --retry 2 --max-time 600 "'"$PARENT_URL"'" -o parent.src.rpm
+            echo "'"$PARENT_SHA"'  parent.src.rpm" | sha256sum -c --strict
+
+            echo "== extracting parent"
+            cd parent
+            rpm2cpio ../parent.src.rpm | cpio -idm --quiet
+            mv ./*.spec ../rpmbuild/SPECS/
+            find . -maxdepth 1 -type f -exec mv {} ../rpmbuild/SOURCES/ \;
+
+            echo "== normalizing the sealed CDSP reference compiler identity"
+            python3 /work/.github/scripts/normalize-identity.py
+
+            echo "== guarding the CDSP shareable memory-region assignment"
+            python3 /work/.github/scripts/cdsp-region-guard.py
+
+            echo "== forcing the raw mAh battery percentage"
+            python3 /work/.github/scripts/raw-capacity-inject.py
+
+            echo "== building the PR32 pogo keyboard driver alongside"
+            python3 /work/.github/scripts/keyboard-driver-inject.py
+
+            echo "== installing BuildRequires"
+            cd /work/build/rpmbuild
+            # rawhide drifts past the exact toolchain pins in the spec; keep the
+            # packages, drop the = version constraints so builddep can resolve.
+            sed -i -E "s/^(BuildRequires:[[:space:]]+(dt-schema|clang|llvm|lld)) = [^[:space:]]+/\\1/" SPECS/*.spec
+            grep -nE "BuildRequires:.*(dt-schema|clang|llvm|lld)" SPECS/*.spec | head -5
+            dnf -y builddep SPECS/*.spec
+            dnf clean all
+            df -h /work
+
+            echo "== building kernel RPM"
+            rpmbuild -bb --define "_topdir /work/build/rpmbuild" SPECS/*.spec \
+              2>&1 | tee /work/build/logs/rpmbuild.log
+          '
+
+      - name: Capture the failing prep tree for debugging
+        if: failure()
+        run: |
+          mkdir -p build/debug
+          docker exec fedora-build bash -c 'f=$(find /work/build/rpmbuild/BUILD -path "*/drivers/remoteproc/qcom_q6v5_pas.c" 2>/dev/null | head -1); if [ -n "$f" ]; then cp "$f" /work/build/debug/ && sha256sum "$f" > /work/build/debug/sha256.txt; fi; g=$(find /work/build/rpmbuild/BUILD -path "*/drivers/power/supply/qcom_battmgr.c" 2>/dev/null | head -1); if [ -n "$g" ]; then cp "$g" /work/build/debug/ && sha256sum "$g" >> /work/build/debug/sha256.txt; fi; ls /work/build/debug' || true
+          docker exec fedora-build chown -R "$(id -u):$(id -g)" /work/build/debug || true
+          sha256sum build/debug/qcom_q6v5_pas.c 2>/dev/null || true
+
+      - name: Stage RPMs for upload
+        if: always()
+        run: |
+          docker exec fedora-build chown -R "$(id -u):$(id -g)" /work/build || true
+          find build -type f \( -name '*.rpm' -o -name '*.log' \) -printf '%p %s bytes\n' || true
+          df -h /
+
+      - name: Upload RPM artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: senemos-uke-kernel-rpms-${{ github.run_id }}
+          path: build/rpmbuild/RPMS/**/*.rpm
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.run_id }}
+          path: |
+            build/logs/**
+            build/debug/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Stop the Fedora container
+        if: always()
+        run: docker rm -f fedora-build || true
